@@ -1302,6 +1302,17 @@ body {
   -webkit-backdrop-filter: blur(calc(12px * var(--vn-window-opacity)));
 }
 
+/* The game canvas scales down from 1280 × 720, including hit areas. */
+@media (any-pointer: coarse) {
+  #window-top { top: auto; bottom: 100%; align-items: flex-end; }
+  #quick-command-row .menu-key { display: none; }
+  #quick-command-row .quick-menu-btn {
+    height: clamp(48px, calc(38px / var(--game-scale, 1)), 88px);
+    padding-inline: 18px;
+    font-size: clamp(16px, calc(13px / var(--game-scale, 1)), 28px);
+  }
+}
+
 .quick-menu-btn:hover,
 .quick-menu-btn:focus-visible {
   transform: none;

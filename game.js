@@ -603,6 +603,7 @@ class VNEngine {
     const scaleY = H / 720;
     const scale = Math.max(0.1, Math.min(scaleX, scaleY));
     if (!Number.isFinite(scale)) return;
+    container.style.setProperty('--game-scale', scale);
     container.style.transform       = `translate(-50%, -50%) scale(${scale})`;
     container.style.transformOrigin = 'center center';
   }
@@ -2442,19 +2443,41 @@ class VNEngine {
 
   _quickSave() {
     if (!this._gameActive || !this.currentLabel) {
-      this._showToast('現在はセーブできません');
+      this._showToast(this._t('saveUnavailable'));
       return;
     }
     this._saveToSlot('quick', 'Q.SAVE');
   }
 
   _quickLoad() {
-    const raw = localStorage.getItem('vn_save_quick');
-    if (!raw) {
-      this._showToast('Q.SAVEのデータがありません');
-      return;
-    }
     this._loadFromSlot('quick', 'Q.LOAD');
+  }
+
+  _validSavePosition(data) {
+    const commands = this.labels[data.label];
+    return Array.isArray(commands) && data.index < commands.length;
+  }
+
+  _readSave(slot) {
+    const raw = localStorage.getItem(`vn_save_${slot}`);
+    if (raw === null) return { empty: true };
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return { invalid: true };
+    }
+    if (!data || typeof data.label !== 'string' || !Array.isArray(this.labels[data.label])
+        || !Number.isInteger(data.index) || data.index < 0
+        || (data.language != null && !VN_CONFIG.i18n.supportedLanguages.includes(data.language))) {
+      return { invalid: true };
+    }
+    // English scripts can split a line into several commands. Check their
+    // upper bound only when the corresponding script bundle is installed.
+    if ((!data.language || data.language === this.currentLanguage) && !this._validSavePosition(data)) {
+      return { invalid: true };
+    }
+    return { data };
   }
 
   // ============================================================
@@ -2472,62 +2495,39 @@ class VNEngine {
     const slotsEl = document.getElementById('save-slots');
     slotsEl.innerHTML = '';
 
-    if (mode === 'load') {
-      const rawQuick = localStorage.getItem('vn_save_quick');
-      if (rawQuick) {
-        const d = JSON.parse(rawQuick);
-        const quickSlot = document.createElement('div');
-        quickSlot.className = 'save-slot quick-save-slot';
-        quickSlot.innerHTML = `
-          <span class="slot-num">Q.SAVE</span>
-          <div class="slot-info">
-            <div class="slot-label">${d.label || '?'}</div>
-            <div class="slot-preview">${d.preview || ''}</div>
-          </div>
-          <span class="slot-date">${d.date || ''}</span>
-        `;
-        quickSlot.addEventListener('click', () => {
-          document.getElementById('save-load-modal').classList.add('hidden');
-          this._loadFromSlot('quick', 'Q.LOAD');
-        });
-        slotsEl.appendChild(quickSlot);
-      }
-    }
-
-    for (let i = 1; i <= 10; i++) {
-      const raw  = localStorage.getItem(`vn_save_${i}`);
+    const slots = Array.from({ length: 10 }, (_, i) => i + 1);
+    if (mode === 'load') slots.unshift('quick');
+    for (const id of slots) {
+      const { data, empty, invalid } = this._readSave(id);
+      const quick = id === 'quick';
+      if (quick && empty) continue;
       const slot = document.createElement('div');
-      slot.className = 'save-slot';
-
-      if (raw) {
-        const d = JSON.parse(raw);
-        slot.innerHTML = `
-          <span class="slot-num">SLOT ${i}</span>
-          <div class="slot-info">
-            <div class="slot-label">${d.label || '?'}</div>
-            <div class="slot-preview">${d.preview || ''}</div>
-          </div>
-          <span class="slot-date">${d.date || ''}</span>
-        `;
+      slot.className = quick ? 'save-slot quick-save-slot' : 'save-slot';
+      const addText = (parent, tag, className, value) => {
+        const el = document.createElement(tag);
+        el.className = className;
+        el.textContent = typeof value === 'string' ? value : '';
+        parent.appendChild(el);
+        return el;
+      };
+      addText(slot, 'span', 'slot-num', quick ? 'Q.SAVE' : `SLOT ${id}`);
+      if (data) {
+        const info = addText(slot, 'div', 'slot-info', '');
+        addText(info, 'div', 'slot-label', data.label);
+        addText(info, 'div', 'slot-preview', data.preview);
+        addText(slot, 'span', 'slot-date', data.date);
+      } else {
+        addText(slot, 'span', 'slot-empty', invalid ? this._t('saveUnreadable') : '--- Empty ---');
+      }
+      if (mode === 'save' || data) {
         slot.addEventListener('click', () => {
           document.getElementById('save-load-modal').classList.add('hidden');
-          if (mode === 'save') {
-            this._showConfirm(this._tf('saveOverwrite', { slot: i }), () => this._saveToSlot(i));
-          } else {
-            this._loadFromSlot(i);
-          }
+          if (mode === 'load') this._loadFromSlot(id, quick ? 'Q.LOAD' : '');
+          else if (empty) this._saveToSlot(id);
+          else this._showConfirm(this._tf('saveOverwrite', { slot: id }), () => this._saveToSlot(id));
         });
       } else {
-        slot.innerHTML = `
-          <span class="slot-num">SLOT ${i}</span>
-          <span class="slot-empty">--- Empty ---</span>
-        `;
-        if (mode === 'save') {
-          slot.addEventListener('click', () => {
-            document.getElementById('save-load-modal').classList.add('hidden');
-            this._saveToSlot(i);
-          });
-        }
+        slot.setAttribute('aria-disabled', 'true');
       }
       slotsEl.appendChild(slot);
     }
@@ -2566,17 +2566,25 @@ class VNEngine {
   }
 
   async _loadFromSlot(slot, slotLabel = '') {
-    const raw = localStorage.getItem(`vn_save_${slot}`);
-    if (!raw) return;
-    this._pauseForVoiceModal();
-    this._stopTypewriter();
-    this._advanceToken++;
-    const d = JSON.parse(raw);
+    const { data: d, empty } = this._readSave(slot);
+    if (!d) {
+      this._showToast(this._t(empty && slot === 'quick' ? 'quickEmpty' : 'saveUnreadable'));
+      return;
+    }
     // The temporary afternoon classroom was replaced by the corrected sunset asset.
     if (d.currentBG === 'classroom_late_afternoon') d.currentBG = 'classroom_evening';
     if (d.language && d.language !== this.currentLanguage) {
+      const previous = this.currentLanguage;
       await this._setLanguage(d.language);
+      if (!this._validSavePosition(d)) {
+        await this._setLanguage(previous);
+        this._showToast(this._t('saveUnreadable'));
+        return;
+      }
     }
+    this._pauseForVoiceModal();
+    this._stopTypewriter();
+    this._advanceToken++;
 
     this._resetGameState();
     this._gameActive = true;
